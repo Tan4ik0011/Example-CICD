@@ -1,0 +1,28 @@
+{
+  "index_patterns": ["nginx-access-*"],
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "@timestamp": {"type": "date"},
+      "nginx": {
+        "properties": {
+          "agent": {"type": "keyword"},
+          "bytes": {"type": "long"},
+          "http_version": {"type": "keyword"},
+          "method": {"type": "keyword"},
+          "path": {"type": "keyword"},
+          "referrer": {"type": "keyword"},
+          "remote_ip": {"type": "ip"},
+          "remote_user": {"type": "keyword"},
+          "request": {"type": "keyword"},
+          "response": {"type": "integer"},
+          "status_class": {"type": "keyword"},
+          "target": {"type": "keyword"}
+        }
+      }
+    }
+  }
+}

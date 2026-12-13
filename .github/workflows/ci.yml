@@ -1,0 +1,71 @@
+name: Nginx log pipeline
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: Logstash and OpenSearch integration test
+    runs-on: ubuntu-24.04
+    env:
+      LOGSTASH_IMAGE: nginx-logstash:tested
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Lint Logstash Dockerfile
+        run: |
+          docker run --rm -i hadolint/hadolint:v2.12.0@sha256:30a8fd2e785ab6176eed53f74769e04f125afb2f74a6c52aef7d463583b6d45e \
+            hadolint --failure-threshold warning - < logstash/Dockerfile
+      - name: Configure virtual memory for OpenSearch
+        run: sudo sysctl -w vm.max_map_count=262144
+      - name: Build and test log ingestion
+        run: |
+          bash scripts/test-stack.sh
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Nginx log ingestion
+
+          | Check | Result |
+          | --- | --- |
+          | Valid request | Indexed with HTTP status `200`, class `2xx` and path `/health` |
+          | Timestamp conversion | Indexed in `nginx-access-2024.12.31` after conversion to UTC |
+          | Invalid requests | Three events routed to `nginx-rejected-*` for JSON, date and request parsing errors |
+          SUMMARY
+      - name: Save tested release image
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected tag vMAJOR.MINOR.PATCH"; exit 1; }
+          docker save --output "$RUNNER_TEMP/logstash.tar" "$LOGSTASH_IMAGE"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: tested-logstash
+          path: ${{ runner.temp }}/logstash.tar
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    name: Publish tested image to GHCR
+    needs: integration
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-logstash
+          path: ${{ runner.temp }}
+      - name: Publish versioned image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/logstash:$GITHUB_REF_NAME"
+          docker load --input "$RUNNER_TEMP/logstash.tar"
+          docker tag nginx-logstash:tested "$image"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          echo "Download: \`docker pull $image\`" >> "$GITHUB_STEP_SUMMARY"

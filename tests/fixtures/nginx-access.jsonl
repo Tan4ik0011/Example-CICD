@@ -1,0 +1,4 @@
+{"time":"01/Jan/2025:01:30:00 +0300","request":"GET /health?q=1 HTTP/1.1","response":"200","bytes":"42"}
+invalid-json
+{"time":"invalid","request":"GET / HTTP/1.1"}
+{"time":"01/Jan/2025:00:00:00 +0000","request":"invalid"}

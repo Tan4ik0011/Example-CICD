@@ -1,0 +1,5 @@
+- pipeline.id: journal
+  path.config: /usr/share/logstash/pipeline/logstash.conf
+- pipeline.id: nginx
+  path.config: /usr/share/logstash/pipeline/nginx.conf
+  pipeline.workers: 1

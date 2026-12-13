@@ -1,0 +1,159 @@
+- name: Deploy Nginx monitoring on Ubuntu 24.04
+  hosts: staging
+  become: true
+  vars:
+    root: /opt/nginx-monitor
+    search: http://127.0.0.1:9200
+    dashboards: http://127.0.0.1:5601
+    dataset: https://raw.githubusercontent.com/elastic/examples/79848a10658bd8a272ea24dab36f75cfd92ed0cf/Common%20Data%20Formats/nginx_json_logs/nginx_json_logs
+  tasks:
+    - name: Check supported host and immutable release reference
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Ubuntu' and ansible_facts['distribution_version'] == '24.04'
+          - release_image is match('^.+@sha256:[a-f0-9]{64}$')
+
+    - name: Install Docker and Compose
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2, curl]
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: Enable Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Persist OpenSearch memory map limit
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-nginx-monitor.conf
+        content: "vm.max_map_count = 262144\n"
+        mode: '0644'
+
+    - name: Read active limit
+      ansible.builtin.command: sysctl -n vm.max_map_count
+      register: map_limit
+      changed_when: false
+
+    - name: Raise active limit
+      ansible.builtin.command: sysctl -w vm.max_map_count=262144
+      when: map_limit.stdout | int < 262144
+
+    - name: Create deployment directory
+      ansible.builtin.file:
+        path: "{{ root }}/data"
+        state: directory
+        mode: '0755'
+
+    - name: Install Compose configuration
+      ansible.builtin.copy:
+        src: ../compose.yaml
+        dest: "{{ root }}/compose.yaml"
+        mode: '0644'
+
+    - name: Select release
+      ansible.builtin.copy:
+        dest: "{{ root }}/.env"
+        content: "LOGSTASH_IMAGE={{ release_image }}\n"
+        mode: '0644'
+
+    - name: Install versioned sample
+      ansible.builtin.get_url:
+        url: "{{ dataset }}"
+        dest: "{{ root }}/data/nginx-access.jsonl"
+        checksum: sha256:05131a0ec5c40884fbf4a066f8a9244b6475ae6a5844b1f10fb38d42d8ff6967
+        mode: '0644'
+
+    - name: Pull private release using temporary registry credentials
+      when: lookup('env', 'CI_REGISTRY_PASSWORD') | length > 0
+      block:
+        - name: Create temporary Docker configuration
+          ansible.builtin.tempfile:
+            state: directory
+          register: auth_dir
+
+        - name: Authenticate to GitLab Registry
+          ansible.builtin.command:
+            argv: [docker, --config, "{{ auth_dir.path }}", login, --username, "{{ lookup('env', 'CI_REGISTRY_USER') }}", --password-stdin, "{{ lookup('env', 'CI_REGISTRY') }}"]
+            stdin: "{{ lookup('env', 'CI_REGISTRY_PASSWORD') }}"
+          no_log: true
+          changed_when: false
+
+        - name: Fetch tested image
+          ansible.builtin.command:
+            argv: [docker, --config, "{{ auth_dir.path }}", pull, "{{ release_image }}"]
+          register: pulled
+          changed_when: "'Downloaded newer image' in pulled.stdout"
+      always:
+        - name: Remove temporary credentials
+          ansible.builtin.file:
+            path: "{{ auth_dir.path }}"
+            state: absent
+          when: auth_dir.path is defined
+
+    - name: Start release
+      ansible.builtin.command: docker compose up -d --no-build --pull missing
+      args:
+        chdir: "{{ root }}"
+      register: compose
+      changed_when: "'Started' in compose.stderr or 'Created' in compose.stderr"
+
+    - name: Wait for the deployed Nginx pipeline
+      ansible.builtin.command: docker compose exec -T logstash curl -fsS http://localhost:9600/_node/pipelines/nginx
+      args:
+        chdir: "{{ root }}"
+      register: pipeline
+      until: pipeline.rc == 0 and 'nginx' in (pipeline.stdout | from_json).pipelines
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Wait for sample ingestion
+      ansible.builtin.uri:
+        url: "{{ search }}/nginx-access-*/_count"
+      register: count
+      until: count.status == 200 and count.json.count >= 51462
+      retries: 90
+      delay: 5
+
+    - name: Wait for Dashboards
+      ansible.builtin.uri:
+        url: "{{ dashboards }}/api/status"
+      register: ready
+      until: ready.status == 200
+      retries: 60
+      delay: 5
+
+    - name: Copy dashboard export
+      ansible.builtin.copy:
+        src: ../dashboards/nginx-access.ndjson
+        dest: "{{ root }}/dashboard.ndjson"
+        mode: '0644'
+      register: export_file
+
+    - name: Read last imported checksum
+      ansible.builtin.command: cat {{ root }}/.dashboard-checksum
+      register: previous
+      failed_when: previous.rc not in [0, 1]
+      changed_when: false
+
+    - name: Import dashboard for this version
+      ansible.builtin.command:
+        argv:
+          - curl
+          - -fsS
+          - -H
+          - 'osd-xsrf: true'
+          - -F
+          - "file=@{{ root }}/dashboard.ndjson"
+          - "{{ dashboards }}/api/saved_objects/_import?overwrite=true"
+      when: previous.stdout != export_file.checksum
+      register: imported
+      failed_when: imported.rc != 0 or (imported.changed and not (imported.stdout | from_json).success)
+
+    - name: Record imported dashboard
+      ansible.builtin.copy:
+        dest: "{{ root }}/.dashboard-checksum"
+        content: "{{ export_file.checksum }}"
+        mode: '0644'
